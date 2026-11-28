@@ -52,3 +52,36 @@ class TestTask2Guards(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+# These tests run without an Ollama server or an official SWE-bench grader.
+class TestSolveOnlyModelLock(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        (self.root / "prepared").mkdir()
+        (self.root / "prepared" / "frozen.json").write_text('{"issues": []}')
+        self.backend = self.root / "backend.json"
+        self.backend.write_text(json.dumps({"settings": {"model": "qwen3:8b"}}))
+        self.args = SimpleNamespace(out=self.root, backend=self.backend)
+
+    def test_backend_lock_unchanged(self):
+        import solve_only_task2 as so
+        so.ensure_backend_locked(self.args, create=True)
+        self.assertEqual(json.loads((self.root / "solver_backend.lock.json").read_text())["model"], "qwen3:8b")
+        so.ensure_backend_locked(self.args, create=False)
+
+    def test_backend_lock_rejects_model_switch(self):
+        import solve_only_task2 as so
+        so.ensure_backend_locked(self.args, create=True)
+        self.backend.write_text(json.dumps({"settings": {"model": "qwen3-coder:30b"}}))
+        with self.assertRaisesRegex(runner.Blocked, "Backend changed"):
+            so.ensure_backend_locked(self.args, create=False)
+
+    def test_old_runs_missing_lock_are_rejected(self):
+        import solve_only_task2 as so
+        old = self.root / "runs" / "issue" / "arm" / "attempt"
+        old.mkdir(parents=True)
+        (old / "summary.json").write_text('{"is_live": true}')
+        with self.assertRaisesRegex(runner.Blocked, "lack a backend lock"):
+            so.ensure_backend_locked(self.args, create=True)
