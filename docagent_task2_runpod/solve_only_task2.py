@@ -11,6 +11,7 @@ Do not use fake/smoke results as evidence, do not relabel ungraded as resolved.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -20,6 +21,43 @@ from pathlib import Path
 import run_task2 as base
 
 ARMS = base.ARMS
+
+
+def ensure_backend_locked(args, create: bool = False) -> None:
+    """Refuse model/config changes once a Task 2 manifest is frozen.
+
+    A selected backend is just an Ollama pull choice; the actual solver config
+    must stay byte-for-byte identical for a full issue cohort.
+    """
+    manifest = args.out / "prepared" / "frozen.json"
+    if not manifest.is_file():
+        if create:
+            raise base.Blocked("Cannot lock backend before a frozen manifest exists")
+        return
+    if not args.backend.is_file():
+        raise base.Blocked(f"Backend config missing: {args.backend}")
+    signature = hashlib.sha256(args.backend.read_bytes()).hexdigest()
+    settings = json.loads(args.backend.read_text(encoding="utf-8")).get("settings", {})
+    lock_path = args.out / "solver_backend.lock.json"
+    if lock_path.exists():
+        lock = json.loads(lock_path.read_text(encoding="utf-8"))
+        if lock["sha256"] != signature or lock["model"] != settings.get("model"):
+            raise base.Blocked(
+                f"Backend changed after prepare: frozen model={lock['model']}. "
+                "Use a separate --out directory and a new manifest for another model."
+            )
+        return
+    # An old output directory with attempts is unsafe to infer the backend for.
+    runs = args.out / "runs"
+    if runs.is_dir() and next(runs.rglob("summary.json"), None):
+        raise base.Blocked("Existing runs lack a backend lock; review them before changing model")
+    if not create:
+        raise base.Blocked("Backend is not locked; rerun prepare before any model session")
+    lock = {"model": settings.get("model"), "sha256": signature,
+            "backend_config_name": args.backend.name,
+            "note": "Immutable for all three arms on each issue; do not combine other models"}
+    lock_path.write_text(json.dumps(lock, indent=2) + "\n", encoding="utf-8")
+    print(f"Frozen experiment backend: {lock['model']} ({signature[:12]})")
 
 
 def record(out: Path, detail: dict) -> None:
@@ -129,7 +167,7 @@ def main() -> int:
     p.add_argument("--docagent", type=Path, default=base.DEFAULT_DOCAGENT)
     p.add_argument("--out", type=Path, default=base.DEFAULT_OUTPUT)
     p.add_argument("--study", type=Path, default=base.HERE / "study.task2.json")
-    p.add_argument("--backend", type=Path, default=base.HERE / "backend.qwen3-coder-30b.json")
+    p.add_argument("--backend", type=Path, default=(base.HERE / "backend.selected.json" if (base.HERE / "backend.selected.json").is_file() else base.HERE / "backend.qwen3-coder-30b.json"))
     args = p.parse_args()
     for key in ("docagent", "out", "study", "backend"):
         setattr(args, key, getattr(args, key).expanduser().resolve())
@@ -141,14 +179,20 @@ def main() -> int:
         elif args.stage == "smoke":
             base.smoke(args)
         elif args.stage == "prepare":
-            base.prepare(args)
+            try:
+                base.prepare(args)
+            finally:
+                if (args.out / "prepared" / "frozen.json").is_file():
+                    ensure_backend_locked(args, create=True)
             record(args.out, {
                 "status": "PREPARED_CONTROLS_PENDING", "official_controls_verified": False,
                 "protocol_deviation": "Deferred official controls if solver runs before grading.",
             })
         elif args.stage in ("pilot", "heldout"):
+            ensure_backend_locked(args)
             run_phase(args, args.stage)
         elif args.stage == "export":
+            ensure_backend_locked(args)
             export(args)
         elif args.stage == "status":
             base.status(args)
