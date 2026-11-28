@@ -10,8 +10,8 @@ mkdir -p "$BG_DIR"
 
 usage() {
   cat <<'USAGE'
-Usage: bash bg_task2.sh start-setup | start-test | status | logs
-  start-setup  Download/install ONLY qwen3:8b; safe to disconnect terminal
+Usage: bash bg_task2.sh start-setup [qwen3:8b|qwen3-coder:30b] | start-test | status | logs
+  start-setup  Download/install ONLY the selected model; defaults to qwen3:8b for backwards compatibility
   start-test   Execute preflight -> fake smoke -> check pinned dataset ->
                prepare -> pilot -> heldout -> export in background.
                Requires successful setup first. Stops at first failure.
@@ -38,15 +38,15 @@ alive() {
 }
 
 worker() {
-  local kind="$1" exit_status=0
+  local kind="$1" selected_model="${2:-}" exit_status=0
   STAGE="$kind"
   trap 'exit_status=$?; printf "%s %s exit_code=%s\n" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$STAGE" "$exit_status" > "$BG_DIR/last_exit.txt"' EXIT
   cd "$HERE"
   echo "START $(date -u +%Y-%m-%dT%H:%M:%SZ): $kind"
   echo "Working directory: $HERE"
   if [[ "$kind" == "setup" ]]; then
-    bash "$HERE/deploy_new_runpod.sh" qwen3:8b
-    echo 'SETUP COMPLETE: only qwen3:8b was requested.'
+    bash "$HERE/deploy_new_runpod.sh" "${selected_model:-qwen3:8b}"
+    echo "SETUP COMPLETE: only ${selected_model:-qwen3:8b} was requested."
   elif [[ "$kind" == "test" ]]; then
     python3 - "$HERE/backend.selected.json" <<'PY'
 import json, sys
@@ -56,9 +56,10 @@ if not p.exists():
     raise SystemExit('ERROR: backend.selected.json absent; run start-setup first')
 with p.open(encoding='utf-8') as f:
     data = json.load(f)
-if data['settings']['model'] != 'qwen3:8b':
-    raise SystemExit('ERROR: selected model is not qwen3:8b: ' + str(data['settings']['model']))
-print('Model locked to qwen3:8b for this run.', flush=True)
+model = data['settings']['model']
+if model not in ('qwen3:8b', 'qwen3-coder:30b'):
+    raise SystemExit('ERROR: unsupported selected model: ' + str(model))
+print('Selected model for this run: ' + model, flush=True)
 PY
     python3 -u solve_only_task2.py preflight
     python3 -u solve_only_task2.py smoke
@@ -69,7 +70,7 @@ PY
     python3 -u solve_only_task2.py pilot
     python3 -u solve_only_task2.py heldout
     python3 -u solve_only_task2.py export
-    echo 'SOLVE-ONLY COMPLETE: /workspace/docagent-task2_submission.zip'
+    echo "SOLVE-ONLY COMPLETE: ${RUN_ROOT}_submission.zip"
     echo 'Note: no official SWE-bench grades yet.'
   else
     echo "Invalid worker: $kind" >&2
@@ -79,7 +80,14 @@ PY
 }
 
 start_job() {
-  local kind="$1" stamp logfile pid
+  local kind="$1" selected_model="${2:-}" stamp logfile pid
+  if [[ "$kind" == "setup" ]]; then
+    selected_model="${selected_model:-qwen3:8b}"
+    case "$selected_model" in qwen3:8b|qwen3-coder:30b) ;; *) echo "ERROR: unsupported model $selected_model" >&2; exit 2 ;; esac
+  elif [[ -n "$selected_model" ]]; then
+    echo 'ERROR: start-test takes no model argument; it uses backend.selected.json from setup.' >&2
+    exit 2
+  fi
   if alive; then
     echo "ERROR: Background task is still running (PID $(cat "$BG_DIR/current.pid"))." >&2
     echo 'Use: bash bg_task2.sh status' >&2
@@ -89,7 +97,7 @@ start_job() {
   logfile="$BG_DIR/${kind}_${stamp}_$$.log"
   printf '%s\n' "$logfile" > "$BG_DIR/current.log"
   printf '%s\n' "STARTED $kind $(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$BG_DIR/last_exit.txt"
-  nohup bash "$HERE/bg_task2.sh" "_worker_${kind}" > "$logfile" 2>&1 < /dev/null &
+  nohup bash "$HERE/bg_task2.sh" "_worker_${kind}" "$selected_model" > "$logfile" 2>&1 < /dev/null &
   pid=$!
   printf '%s\n' "$pid" > "$BG_DIR/current.pid"
   echo "Started $kind in background, PID $pid"
@@ -99,9 +107,9 @@ start_job() {
 }
 
 case "${1:-}" in
-  start-setup) start_job setup ;;
-  start-test) start_job test ;;
-  _worker_setup) worker setup ;;
+  start-setup) start_job setup "${2:-}" ;;
+  start-test) start_job test "${2:-}" ;;
+  _worker_setup) worker setup "${2:-}" ;;
   _worker_test) worker test ;;
   status)
     if alive; then
